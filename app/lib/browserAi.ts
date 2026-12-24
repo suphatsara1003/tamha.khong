@@ -59,7 +59,7 @@ export async function analyzeImageInBrowser(
       onStatus?.("กำลังดาวน์โหลดโมเดล AI ขนาดเล็ก (~14 MB)...");
       classifierPromise = pipeline(
         "image-classification",
-        "Xenova/mobilenet_v2_1.0_224"
+        "Xenova/vit-base-patch16-224"
       );
     }
 
