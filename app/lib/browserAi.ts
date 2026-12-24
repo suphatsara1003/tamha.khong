@@ -50,16 +50,17 @@ export async function analyzeImageInBrowser(
             "อุปกรณ์นี้ใช้เวลาประมวลผลนานเกินไป กรุณากรอกรายละเอียดสิ่งของด้วยตนเอง"
           )
         ),
-      25000 // ตัดการทำงานที่ 25 วินาที
+      90000 // <-- เปลี่ยนจาก 25000 เป็น 90000 (90 วินาที)
     )
   );
 
   const runAnalysis = async (): Promise<string> => {
     if (!classifierPromise) {
-      onStatus?.("กำลังดาวน์โหลดโมเดล AI ขนาดเล็ก (~14 MB)...");
+      onStatus?.("กำลังดาวน์โหลดโมเดล AI (ครั้งแรกอาจใช้เวลา 30-60 วินาที)...");
       classifierPromise = pipeline(
         "image-classification",
-        "Xenova/vit-base-patch16-224"
+        "Xenova/vit-base-patch16-224",
+        { dtype: "q8" } // <-- เพิ่มบรรทัดนี้เพื่อใช้ไฟล์ขนาดย่อที่โหลดไวขึ้น
       );
     }
 
