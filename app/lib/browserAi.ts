@@ -3,34 +3,87 @@ import { pipeline, env } from "@huggingface/transformers";
 // ปิดการโหลดโมเดลจากเครื่อง (บังคับให้เบราว์เซอร์ดาวน์โหลดจาก Hugging Face)
 env.allowLocalModels = false;
 
-let captionerPromise: Promise<any> | null = null;
+let classifierPromise: Promise<any> | null = null;
 
+// ฟังก์ชันย่อรูปภาพด้วย Canvas เหลือ 224x224 เพื่อลดการใช้ RAM บนมือถือ/iPad
+async function resizeImageToDataUrl(file: File, size = 224): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const objectUrl = URL.createObjectURL(file);
+
+    img.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext("2d");
+
+      if (!ctx) {
+        URL.revokeObjectURL(objectUrl);
+        reject(new Error("เบราว์เซอร์ไม่รองรับการย่อรูปภาพ"));
+        return;
+      }
+
+      ctx.drawImage(img, 0, 0, size, size);
+      URL.revokeObjectURL(objectUrl);
+      resolve(canvas.toDataURL("image/jpeg", 0.8));
+    };
+
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error("ไม่สามารถอ่านไฟล์รูปภาพได้"));
+    };
+
+    img.src = objectUrl;
+  });
+}
+
+// ฟังก์ชันวิเคราะห์รูปภาพด้วย MobileNet (เบาที่สุด รันบนมือถือ/iPad ได้)
 export async function analyzeImageInBrowser(
   file: File,
   onStatus?: (status: string) => void
 ): Promise<string> {
-  if (!captionerPromise) {
-    onStatus?.("กำลังดาวน์โหลดโมเดล AI (ครั้งแรกอาจรอสักครู่)...");
-    captionerPromise = pipeline(
-      "image-to-text",
-      "Xenova/vit-gpt2-image-captioning"
-    );
-  }
+  const timeoutPromise = new Promise<never>((_, reject) =>
+    setTimeout(
+      () =>
+        reject(
+          new Error(
+            "อุปกรณ์นี้ใช้เวลาประมวลผลนานเกินไป กรุณากรอกรายละเอียดสิ่งของด้วยตนเอง"
+          )
+        ),
+      25000 // ตัดการทำงานที่ 25 วินาที
+    )
+  );
 
-  const captioner = await captionerPromise;
-
-  onStatus?.("กำลังวิเคราะห์รูปภาพ...");
-  const imageUrl = URL.createObjectURL(file);
-
-  try {
-    const output = await captioner(imageUrl);
-    if (Array.isArray(output) && output[0]?.generated_text) {
-      return output[0].generated_text.trim();
+  const runAnalysis = async (): Promise<string> => {
+    if (!classifierPromise) {
+      onStatus?.("กำลังดาวน์โหลดโมเดล AI ขนาดเล็ก (~14 MB)...");
+      classifierPromise = pipeline(
+        "image-classification",
+        "Xenova/mobilenet_v2_1.0_224"
+      );
     }
+
+    const classifier = await classifierPromise;
+
+    onStatus?.("กำลังย่อรูปภาพและวิเคราะห์...");
+    const resizedDataUrl = await resizeImageToDataUrl(file, 224);
+
+    // ดึงคำทำนายที่มั่นใจที่สุด 3 อันดับแรก
+    const output = await classifier(resizedDataUrl, { topk: 3 });
+
+    if (Array.isArray(output) && output.length > 0) {
+      // นำ label เช่น "coffee mug, cup" มารวมกันเพื่อให้ parseEnglishCaptionToThai จับคู่ได้แม่นขึ้น
+      const labels = output
+        .map((item: any) => String(item.label || "").trim())
+        .filter(Boolean)
+        .join(", ");
+      return labels;
+    }
+
     throw new Error("ไม่สามารถอ่านผลลัพธ์จาก AI ได้");
-  } finally {
-    URL.revokeObjectURL(imageUrl);
-  }
+  };
+
+  return Promise.race([runAnalysis(), timeoutPromise]);
 }
 
 export type ParsedAiResult = {
@@ -43,7 +96,7 @@ export type ParsedAiResult = {
 export function parseEnglishCaptionToThai(caption: string): ParsedAiResult {
   const lower = caption.toLowerCase();
 
-  // แยกสี
+  // แยกสี (MobileNet เน้นบอกชนิดสิ่งของ อาจไม่ระบุสีบ่อยเหมือน GPT-2 แต่เก็บไว้รองรับได้)
   const colorMap: Record<string, string> = {
     white: "ขาว",
     black: "ดำ",
@@ -69,15 +122,15 @@ export function parseEnglishCaptionToThai(caption: string): ParsedAiResult {
     }
   }
 
-  // แยกสิ่งของและหมวดหมู่ (ตรงกับตัวเลือกใน <select>)
+  // แยกสิ่งของและหมวดหมู่ (เพิ่มคำศัพท์ที่ MobileNet ชอบตอบ เช่น mug, cellular telephone, computer mouse)
   const itemMap: { keywords: string[]; name: string; category: string }[] = [
     {
-      keywords: ["computer mouse", "mouse"],
+      keywords: ["mouse", "computer mouse"],
       name: "เมาส์คอมพิวเตอร์",
       category: "อุปกรณ์อิเล็กทรอนิกส์",
     },
     {
-      keywords: ["cell phone", "phone", "smartphone", "iphone"],
+      keywords: ["cellular telephone", "cell phone", "phone", "smartphone", "iphone", "ipod"],
       name: "โทรศัพท์มือถือ",
       category: "อุปกรณ์อิเล็กทรอนิกส์",
     },
@@ -97,32 +150,32 @@ export function parseEnglishCaptionToThai(caption: string): ParsedAiResult {
       category: "อุปกรณ์อิเล็กทรอนิกส์",
     },
     {
-      keywords: ["wallet", "purse"],
+      keywords: ["wallet", "purse", "billfold"],
       name: "กระเป๋าสตางค์",
       category: "กระเป๋าและเครื่องแต่งกาย",
     },
     {
-      keywords: ["backpack", "bag", "handbag"],
+      keywords: ["backpack", "bag", "handbag", "mailbag", "tote"],
       name: "กระเป๋า",
       category: "กระเป๋าและเครื่องแต่งกาย",
     },
     {
-      keywords: ["key", "keys"],
+      keywords: ["key", "keys", "padlock"],
       name: "กุญแจ",
       category: "กุญแจ",
     },
     {
-      keywords: ["watch"],
+      keywords: ["watch", "digital watch", "analog clock"],
       name: "นาฬิกา",
       category: "เครื่องประดับ",
     },
     {
-      keywords: ["glasses", "sunglasses"],
+      keywords: ["glasses", "sunglasses", "sunglass"],
       name: "แว่นตา",
       category: "ของใช้ส่วนตัว",
     },
     {
-      keywords: ["bottle", "water bottle", "cup", "mug"],
+      keywords: ["coffee mug", "mug", "cup", "water bottle", "bottle", "water jug", "thermos"],
       name: "ขวดน้ำ / แก้วน้ำ",
       category: "ของใช้ส่วนตัว",
     },
@@ -132,7 +185,7 @@ export function parseEnglishCaptionToThai(caption: string): ParsedAiResult {
       category: "ของใช้ส่วนตัว",
     },
     {
-      keywords: ["card", "id card", "passport"],
+      keywords: ["card", "id card", "passport", "envelope"],
       name: "บัตร / เอกสาร",
       category: "เอกสารและบัตร",
     },
